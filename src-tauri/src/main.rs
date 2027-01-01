@@ -10,6 +10,7 @@ fn main() {
             license::deactivate_license,
             license::is_activated,
             license::get_license_status,
+            license::check_license_health,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

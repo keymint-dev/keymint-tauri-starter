@@ -69,6 +69,25 @@ struct ApiResponse {
     message: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ErrorBody {
+    #[serde(rename = "errorCode")]
+    error_code: Option<String>,
+}
+
+/// Keymint said no to this license. Anything else means "couldn't verify" and
+/// must not log the user out. Don't check the HTTP status instead: a problem
+/// with your own API key is also a 401 or 403.
+fn is_rejected(error_code: Option<&str>) -> bool {
+    matches!(
+        error_code,
+        Some("license_invalid_or_forbidden") // unknown, expired, blocked or wrong device
+            | Some("activation_limit_reached")
+            | Some("subscription_required") // your Keymint subscription lapsed
+            | Some("product_not_found") // the product was disabled or removed
+    )
+}
+
 #[derive(Serialize, Deserialize)]
 struct LicenseState {
     license_key: String,
@@ -177,6 +196,59 @@ pub async fn deactivate_license() -> Result<String, String> {
     }
 }
 
+/// Asks Keymint about a license. Activating again on the same device doesn't
+/// use another seat. `Ok(false)` means rejected; `Err` means it couldn't be
+/// verified (offline, 429, 5xx, a response that isn't Keymint's).
+async fn verify_license(
+    api_base: &str,
+    license_key: String,
+    host_id: String,
+) -> Result<bool, String> {
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{}/key/activate", api_base))
+        .header("Authorization", format!("Bearer {}", CLIENT_API_KEY))
+        .header("Content-Type", "application/json")
+        .json(&ActivateRequest {
+            product_id: PRODUCT_ID.to_string(),
+            license_key,
+            host_id,
+        })
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {}", e))?;
+
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(true);
+    }
+
+    // A body that isn't Keymint's JSON (a proxy's error page) has no errorCode.
+    let error_code = resp
+        .json::<ErrorBody>()
+        .await
+        .ok()
+        .and_then(|body| body.error_code);
+    if is_rejected(error_code.as_deref()) {
+        return Ok(false);
+    }
+    Err(format!("Couldn't verify the license ({})", status))
+}
+
+/// Rechecks the saved license and removes it only if Keymint rejected it.
+/// On `Err`, keep the app open and try again later.
+#[tauri::command]
+pub async fn check_license_health() -> Result<bool, String> {
+    let Some(state) = read_state().filter(|s| s.activated) else {
+        return Ok(false);
+    };
+    let valid = verify_license(API_BASE, state.license_key, host_id()?).await?;
+    if !valid {
+        clear_state();
+    }
+    Ok(valid)
+}
+
 #[tauri::command]
 pub fn is_activated() -> bool {
     read_state().map(|s| s.activated).unwrap_or(false)
@@ -233,6 +305,77 @@ mod tests {
     fn unreadable_machine_id_is_an_error_not_a_shared_fallback() {
         assert_eq!(host_id_from_machine_id("").unwrap_err(), DEVICE_ID_ERROR);
         assert_eq!(host_id_from_machine_id("  \n").unwrap_err(), DEVICE_ID_ERROR);
+    }
+
+    /// Answers one request with the given response and returns what
+    /// `verify_license` made of it.
+    async fn verify_against(status: &str, body: &str) -> Result<bool, String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let response = format!(
+            "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            status,
+            body.len(),
+            body
+        );
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            // The JSON body is flat, so its closing brace ends the request.
+            while !request.ends_with(b"}") {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(n, 0, "connection closed before the request ended");
+                request.extend_from_slice(&chunk[..n]);
+            }
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let result = verify_license(&base, "KEY".to_string(), "HOST".to_string()).await;
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn accepted_license_is_valid() {
+        let body = r#"{"code":0,"message":"License valid"}"#;
+        assert_eq!(verify_against("200 OK", body).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn only_listed_error_codes_reject_the_license() {
+        for (status, code) in [
+            ("401 Unauthorized", "license_invalid_or_forbidden"),
+            ("403 Forbidden", "activation_limit_reached"),
+            ("402 Payment Required", "subscription_required"),
+            ("404 Not Found", "product_not_found"),
+        ] {
+            let body = format!(r#"{{"message":"no","code":1,"errorCode":"{}"}}"#, code);
+            assert_eq!(verify_against(status, &body).await, Ok(false), "{}", code);
+        }
+    }
+
+    #[tokio::test]
+    async fn anything_else_keeps_the_license() {
+        for (status, body) in [
+            ("401 Unauthorized", r#"{"code":1,"errorCode":"api_key_invalid"}"#),
+            ("403 Forbidden", r#"{"code":1,"errorCode":"ip_not_allowed"}"#),
+            ("403 Forbidden", "<html>blocked by proxy</html>"),
+            ("429 Too Many Requests", r#"{"code":1}"#),
+            ("503 Service Unavailable", ""),
+        ] {
+            assert!(verify_against(status, body).await.is_err(), "{} {}", status, body);
+        }
+    }
+
+    #[tokio::test]
+    async fn being_offline_keeps_the_license() {
+        // Bind then drop, so nothing listens on the port.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let result = verify_license(&base, "KEY".to_string(), "HOST".to_string()).await;
+        assert!(result.is_err());
     }
 
     fn live_creds() -> Option<(String, String, String)> {

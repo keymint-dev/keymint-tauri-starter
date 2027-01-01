@@ -35,6 +35,7 @@ These are read at compile time via `option_env!()`. Set them before `cargo build
 - **Rust license module** — activate, deactivate, status check via Keymint REST API
 - **Machine binding** — host ID derived from the OS machine ID (`machine-uid` crate), hashed before it is sent (see [Host ID](#host-id))
 - **Local persistence** — stores license state in `license.json` under the OS local data directory (see [License state file](#license-state-file))
+- **Saved license check** — a saved license opens the app right away, also offline, and is rechecked in the background (see [Launch and recheck](#launch-and-recheck))
 - **Activation UI** — plain HTML/JS frontend that calls Rust via Tauri `invoke()` from the `window.__TAURI__` global (`app.withGlobalTauri`), so no remote scripts are loaded and it works offline
 - **Key masking** — stored keys are masked when returned to the frontend
 
@@ -60,6 +61,15 @@ These are read at compile time via `option_env!()`. Set them before `cargo build
 | `deactivate_license` | Deactivate the current license |
 | `is_activated` | Check if a valid license is stored |
 | `get_license_status` | Get masked key + activation state |
+| `check_license_health` | Recheck the saved license with Keymint |
+
+## Launch and recheck
+
+When the app starts, `src/index.html` calls `is_activated`. If a license is saved, the app opens without waiting for the network, and `check_license_health` rechecks the license in the background, then again every 24 hours while the app is open. If none is saved, the activation screen shows.
+
+The saved license is removed, and the activation screen comes back, only when Keymint's response has one of these `errorCode` values: `license_invalid_or_forbidden`, `activation_limit_reached`, `subscription_required` or `product_not_found`. Anything else, such as no internet, a `429`, a `5xx` or a problem with your own API key, keeps the app open.
+
+Replace the `#app` section in `src/index.html` with your own app.
 
 ## License state file
 
