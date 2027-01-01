@@ -13,11 +13,17 @@
     button { width: 100%; padding: .5rem; background: #2563eb; color: #fff; border: none; border-radius: 4px; cursor: pointer; }
     button:disabled { opacity: .6; }
     .status { margin-top: .75rem; font-size: .8rem; text-align: center; }
-    .ok { color: #16a34a; } .err { color: #dc2626; }
+    .err { color: #dc2626; }
   </style>
 </head>
 <body>
-  <div class="card">
+  <!-- Shown once a license is saved. Replace this with your app. -->
+  <div id="app" class="card" hidden>
+    <h2>License Activated</h2>
+    <p>Your app is ready. Replace this section with your actual application.</p>
+  </div>
+
+  <div id="activation" class="card" hidden>
     <h2>Activate License</h2>
     <p>Enter your license key to unlock the app.</p>
     <input id="key" type="text" placeholder="KM-XXXX-XXXX-XXXX" maxlength="64" />
@@ -29,9 +35,50 @@
     // app.withGlobalTauri. No remote code is loaded, so the app works offline.
     const { invoke } = window.__TAURI__.core;
 
+    const appEl = document.getElementById('app');
+    const activationEl = document.getElementById('activation');
     const keyInput = document.getElementById('key');
     const statusEl = document.getElementById('status');
     const btnEl = document.getElementById('btn');
+
+    const RECHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+    function showApp() {
+      activationEl.hidden = true;
+      appEl.hidden = false;
+    }
+
+    function showActivation(message = '') {
+      appEl.hidden = true;
+      activationEl.hidden = false;
+      statusEl.textContent = message;
+      statusEl.className = message ? 'status err' : 'status';
+    }
+
+    // Goes back to activation only if Keymint rejected the license. An error
+    // means it couldn't be checked (offline, server trouble), so the app stays
+    // open and the next check tries again.
+    async function recheck() {
+      if (appEl.hidden) return;
+      try {
+        const valid = await invoke('check_license_health');
+        if (!valid) showActivation('This license is no longer valid. Enter a license key to continue.');
+      } catch (e) {
+        console.warn(e);
+      }
+    }
+
+    // A saved license opens the app straight away, also without internet, and
+    // is rechecked in the background.
+    async function start() {
+      if (await invoke('is_activated')) {
+        showApp();
+        recheck();
+      } else {
+        showActivation();
+      }
+      setInterval(recheck, RECHECK_INTERVAL_MS);
+    }
 
     btnEl.onclick = async () => {
       const licenseKey = keyInput.value.trim();
@@ -40,14 +87,15 @@
       statusEl.textContent = 'Activating...';
       statusEl.className = 'status';
       try {
-        const msg = await invoke('activate_license', { licenseKey });
-        statusEl.textContent = msg;
-        statusEl.className = 'status ok';
+        await invoke('activate_license', { licenseKey });
+        showApp();
       } catch (e) {
         statusEl.textContent = e;
         statusEl.className = 'status err';
       } finally { btnEl.disabled = false; }
     };
+
+    start();
   </script>
 </body>
 </html>
